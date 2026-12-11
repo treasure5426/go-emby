@@ -245,8 +245,12 @@ func (a *App) listDTO(x Item, r *http.Request, u User) M {
 		}
 		return m
 	}
-	folder := x.Kind == "Series" || x.Kind == "Season"
-	m := M{"Id": x.ID, "ServerId": a.serverID, "ParentId": x.Parent, "Name": x.Name, "SortName": x.Name, "Overview": x.Overview, "Type": x.Kind, "IsFolder": folder, "MediaType": "Video", "LocationType": "FileSystem", "ProductionYear": x.Year, "IndexNumber": x.Episode, "ParentIndexNumber": x.Season, "ImageTags": M{}, "BackdropImageTags": []string{}, "PrimaryImageAspectRatio": 2.0 / 3, "DateCreated": time.Unix(0, x.Mtime).UTC().Format(time.RFC3339), "UserData": M{"Played": false, "IsFavorite": false, "PlaybackPositionTicks": 0, "Key": x.ID}}
+	folder := x.Kind == "Series" || x.Kind == "Season" || x.Kind == kindArtist || x.Kind == kindAlbum
+	mediaType := "Video"
+	if x.Kind == kindAudio || x.Kind == kindAlbum || x.Kind == kindArtist {
+		mediaType = "Audio"
+	}
+	m := M{"Id": x.ID, "ServerId": a.serverID, "ParentId": x.Parent, "Name": x.Name, "SortName": x.Name, "Overview": x.Overview, "Type": x.Kind, "IsFolder": folder, "MediaType": mediaType, "LocationType": "FileSystem", "ProductionYear": x.Year, "IndexNumber": x.Episode, "ParentIndexNumber": x.Season, "ImageTags": M{}, "BackdropImageTags": []string{}, "PrimaryImageAspectRatio": 2.0 / 3, "DateCreated": time.Unix(0, x.Mtime).UTC().Format(time.RFC3339), "UserData": M{"Played": false, "IsFavorite": false, "PlaybackPositionTicks": 0, "Key": x.ID}}
 	if x.Poster != "" {
 		m["ImageTags"] = M{"Primary": a.listImageTag(x)}
 	}
@@ -289,6 +293,13 @@ func (a *App) listDTOs(items []Item, r *http.Request, u User) []M {
 			m["MediaSourceCount"] = 1
 		}
 		out = append(out, m)
+	}
+	if len(items) > 0 {
+		ids := make([]string, 0, len(items))
+		for _, x := range items {
+			ids = append(ids, x.ID)
+		}
+		a.patchMusicList(out, ids, positions)
 	}
 	if !u.API && len(items) > 0 && !strings.EqualFold(q(r, "EnableUserData"), "false") {
 		rows, e := a.db.Query("SELECT item,position,played FROM userdata WHERE user_id=? AND item IN ("+strings.TrimRight(strings.Repeat("?,", len(items)), ",")+")", args...)

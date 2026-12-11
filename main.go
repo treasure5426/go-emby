@@ -92,6 +92,7 @@ func (a *App) init() {
 	must(a.postgresSchema())
 	must(a.versionsSchema())
 	must(a.initialsSchema())
+	must(a.musicSchema())
 	mustExecLogin := `CREATE TABLE IF NOT EXISTS user_logins(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, last_login BIGINT NOT NULL)`
 	_, loginErr := a.db.Exec(mustExecLogin)
 	must(loginErr)
@@ -413,6 +414,9 @@ func (a *App) serve(w http.ResponseWriter, r *http.Request) {
 	if a.browseRoute(w, r, u, p) {
 		return
 	}
+	if a.playlistRoute(w, r, u, p) {
+		return
+	}
 	if strings.HasPrefix(l, "/admin/") {
 		if !u.Admin || u.API {
 			fail(w, 403, "需要管理员账号")
@@ -478,7 +482,7 @@ func (a *App) serve(w http.ResponseWriter, r *http.Request) {
 			a.db.QueryRow("SELECT count(*) FROM items WHERE kind=?", v).Scan(&n)
 			m[k] = n
 		}
-		respond(w, m)
+		respond(w, a.musicCounts(m))
 		return
 	}
 	if l == "/sessions" {
@@ -600,6 +604,24 @@ func (a *App) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if strings.HasPrefix(l, "/audio/") {
+		s := strings.Split(p, "/")
+		if len(s) >= 3 {
+			verb := strings.ToLower(s[2])
+			switch {
+			case strings.HasPrefix(verb, "playbackinfo"):
+				a.audioPlaybackInfo(w, r, u, s[1])
+			case strings.HasPrefix(verb, "stream"), strings.EqualFold(verb, "universal"), strings.HasPrefix(verb, "original"):
+				// Direct play only: no transcoding or HLS is offered for audio.
+				a.audioStream(w, r, u, s[1])
+			default:
+				fail(w, 400, "不支持音频转码或 HLS，请选择直接播放")
+			}
+			return
+		}
+		fail(w, 404, "音频接口不完整")
+		return
+	}
 	if strings.HasPrefix(l, "/videos/") {
 		s := strings.Split(p, "/")
 		if len(s) >= 4 && (strings.HasPrefix(strings.ToLower(s[3]), "stream") || strings.EqualFold(s[3], "original")) {
@@ -684,6 +706,11 @@ func (a *App) password(w http.ResponseWriter, r *http.Request, u User, uid strin
 	respond(w, M{"ok": true})
 }
 func (a *App) admin(w http.ResponseWriter, r *http.Request, u User, p string) {
+	// Plugin calls may hit slow upstreams, so they run outside the write lock.
+	if strings.HasPrefix(p, "/admin/plugins") {
+		a.pluginAdmin(w, r, u, p)
+		return
+	}
 	if r.Method != "GET" {
 		a.write.Lock()
 		defer a.write.Unlock()
@@ -991,16 +1018,25 @@ func (a *App) item(i string) (Item, error) {
 	return readItem(a.db.QueryRow("SELECT "+cols+" FROM items WHERE id=?", i))
 }
 func (a *App) dto(x Item) M {
-	folder := x.Kind == "Series" || x.Kind == "Season"
+	folder := x.Kind == "Series" || x.Kind == "Season" || x.Kind == kindArtist || x.Kind == kindAlbum
+	mediaType := "Video"
+	if x.Kind == kindAudio || x.Kind == kindAlbum || x.Kind == kindArtist {
+		mediaType = "Audio"
+	}
 	tags := M{}
 	if x.Poster != "" {
 		tags["Primary"] = digest(x.Poster + strconv.FormatInt(x.Mtime, 10))[:12]
 	}
-	m := M{"Id": x.ID, "ServerId": a.serverID, "ParentId": x.Parent, "Name": x.Name, "SortName": x.Name, "Type": x.Kind, "IsFolder": folder, "Path": x.Path, "Overview": x.Overview, "ProductionYear": x.Year, "IndexNumber": x.Episode, "ParentIndexNumber": x.Season, "ImageTags": tags, "BackdropImageTags": []string{}, "MediaType": "Video", "LocationType": "FileSystem", "UserData": M{"PlaybackPositionTicks": 0, "Played": false, "IsFavorite": false}, "CanDownload": false}
+	m := M{"Id": x.ID, "ServerId": a.serverID, "ParentId": x.Parent, "Name": x.Name, "SortName": x.Name, "Type": x.Kind, "IsFolder": folder, "Path": x.Path, "Overview": x.Overview, "ProductionYear": x.Year, "IndexNumber": x.Episode, "ParentIndexNumber": x.Season, "ImageTags": tags, "BackdropImageTags": []string{}, "MediaType": mediaType, "LocationType": "FileSystem", "UserData": M{"PlaybackPositionTicks": 0, "Played": false, "IsFavorite": false}, "CanDownload": false}
 	if !folder {
-		m["MediaSources"] = []M{a.source(x, "")}
+		if x.Kind == kindAudio {
+			m["MediaSources"] = a.audioSources(x, "")
+		} else {
+			m["MediaSources"] = []M{a.source(x, "")}
+		}
 	}
 	a.enrich(x, m)
+	a.enrichMusic(x, m)
 	if x.Kind == "Movie" {
 		delete(m, "IndexNumber")
 		delete(m, "ParentIndexNumber")
@@ -1060,7 +1096,7 @@ func (a *App) items(w http.ResponseWriter, r *http.Request, u User, latest bool)
 		return
 	}
 	if resume {
-		where += " AND kind IN ('Movie','Episode') AND id IN (SELECT item FROM userdata WHERE user_id=? AND position>0 AND played=0)"
+		where += " AND kind IN ('Movie','Episode','Audio') AND id IN (SELECT item FROM userdata WHERE user_id=? AND position>0 AND played=0)"
 		args = append(args, u.ID)
 	}
 	parent := q(r, "ParentId")
@@ -1233,7 +1269,7 @@ func (a *App) reserve(u User, item string) error {
 }
 func (a *App) playback(w http.ResponseWriter, r *http.Request, u User, i string) {
 	x, e := a.item(i)
-	if e != nil || x.URL == "" {
+	if e != nil || (x.URL == "" && x.Kind != kindAudio) {
 		fail(w, 404, "无可播放源")
 		return
 	}
@@ -1242,6 +1278,10 @@ func (a *App) playback(w http.ResponseWriter, r *http.Request, u User, i string)
 			fail(w, 403, e.Error())
 			return
 		}
+	}
+	if x.Kind == kindAudio {
+		respond(w, M{"MediaSources": a.audioSources(x, token(r)), "PlaySessionId": id()})
+		return
 	}
 	respond(w, M{"MediaSources": a.versionSources(x, r, u, false), "PlaySessionId": id()})
 }

@@ -49,7 +49,9 @@ func (a *App) indexMetadataGeneration(lib, generation string, jobs ...string) er
 	// Page the catalog and close rows before writing, keeping memory and locks bounded.
 	after := ""
 	for {
-		rows, e := a.db.Query("SELECT "+cols+" FROM items WHERE id>? AND (?='' OR lib=?) AND (?='' OR seen=?) ORDER BY id LIMIT 100", after, lib, lib, generation, generation)
+		// Music metadata comes from embedded tags during the scan, so it must not be
+		// overwritten by the NFO sidecar pass.
+		rows, e := a.db.Query("SELECT "+cols+" FROM items WHERE id>? AND (?='' OR lib=?) AND (?='' OR seen=?) AND kind NOT IN ('Audio','MusicAlbum','MusicArtist') ORDER BY id LIMIT 100", after, lib, lib, generation, generation)
 		if e != nil {
 			return e
 		}
@@ -718,7 +720,7 @@ func (a *App) browseFilters(r *http.Request, u User, where string, args []any, l
 		args = append(args, u.ID)
 	}
 	if latest && q(r, "IncludeItemTypes") == "" {
-		where += " AND kind IN ('Movie','Series')"
+		where += " AND kind IN ('Movie','Series','MusicAlbum')"
 	}
 	if v := q(r, "IsFolder"); v != "" {
 		if strings.EqualFold(v, "true") {

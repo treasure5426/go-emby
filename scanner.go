@@ -91,6 +91,13 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 	a.changeActivity(job, func(v *activityEntry) { v.State = "counting"; v.Name = libraryName })
 	start := time.Now()
 	gen := id()
+	// Music libraries index real audio files; other libraries index .strm pointers.
+	accept := func(path string) bool { return strings.EqualFold(filepath.Ext(path), ".strm") }
+	if kind == "music" {
+		accept = func(path string) bool {
+			return isAudioPath(path) || strings.EqualFold(filepath.Ext(path), ".strm")
+		}
+	}
 	if _, e := a.db.Exec("UPDATE libraries SET status='scanning',error='' WHERE id=?", lib); e != nil {
 		jobErr = e
 		return
@@ -105,7 +112,7 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 			message = scanErr.Error()
 		}
 		var count int
-		a.db.QueryRow("SELECT count(*) FROM items WHERE lib=? AND kind IN ('Movie','Episode')", lib).Scan(&count)
+		a.db.QueryRow("SELECT count(*) FROM items WHERE lib=? AND kind IN ('Movie','Episode','Audio')", lib).Scan(&count)
 		a.db.Exec("UPDATE libraries SET status=?,error=?,count=?,duration=?,scanned=? WHERE id=?", status, message, count, time.Since(start).Seconds(), time.Now().Unix(), lib)
 	}()
 	previous, e := a.previousSnapshot(lib)
@@ -165,7 +172,7 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 			return e
 		}
 		current[path] = fileStamp{fi.Size(), fi.ModTime().UnixNano()}
-		if strings.EqualFold(filepath.Ext(path), ".strm") {
+		if accept(path) {
 			total++
 		}
 		return nil
@@ -230,6 +237,7 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 		return nil
 	}
 	lastSeries, lastSeason := "", ""
+	musicCache := newMusicScanCache()
 	dirtyDirs := changedSidecars(previous, current)
 	// A directory-sized working set, no full-library item map.
 	scanErr = walk(func(path string, d fs.DirEntry, walkErr error) error {
@@ -245,7 +253,7 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 			}
 			return nil
 		}
-		if !strings.EqualFold(filepath.Ext(path), ".strm") {
+		if !accept(path) {
 			return nil
 		}
 		a.changeActivity(job, func(v *activityEntry) { v.Current = d.Name() })
@@ -263,6 +271,9 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 			} else if e != sql.ErrNoRows {
 				return e
 			}
+		}
+		if kind == "music" {
+			return a.indexMusicFile(save, musicCache, lib, path, fi)
 		}
 		if kind == "tvshows" {
 			x.Kind = "Episode"

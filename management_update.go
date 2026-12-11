@@ -47,7 +47,9 @@ func (a *App) createLibrary(w http.ResponseWriter, name, kind, path string, path
 		}
 		validated = append(validated, real)
 	}
-	if kind != "tvshows" {
+	switch kind {
+	case "tvshows", "music":
+	default:
 		kind = "movies"
 	}
 	key := id()

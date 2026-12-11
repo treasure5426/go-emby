@@ -76,7 +76,7 @@ func (a *App) commitSnapshot(lib string, current fileSnapshot, allowEmpty bool, 
 	}
 	count := 0
 	for p := range current {
-		if strings.EqualFold(filepath.Ext(p), ".strm") {
+		if strings.EqualFold(filepath.Ext(p), ".strm") || isAudioPath(p) {
 			count++
 			if _, e = stmt.Exec(p); e != nil {
 				stmt.Close()
@@ -110,10 +110,15 @@ func (a *App) commitSnapshot(lib string, current fileSnapshot, allowEmpty bool, 
 		}
 		filter = " AND (" + strings.Join(clauses, " OR ") + ")"
 	}
-	if _, e = tx.Exec("DELETE FROM items WHERE lib=? AND kind IN ('Movie','Episode') AND NOT EXISTS (SELECT 1 FROM present_media p WHERE p.path=items.path)"+filter, args...); e != nil {
+	if _, e = tx.Exec("DELETE FROM items WHERE lib=? AND kind IN ('Movie','Episode','Audio') AND NOT EXISTS (SELECT 1 FROM present_media p WHERE p.path=items.path)"+filter, args...); e != nil {
 		return e
 	}
-	for _, kind := range []string{"Season", "Series"} {
+	// Artwork rows live outside the items cascade, so clear them for albums that
+	// are about to lose their last child.
+	if _, e = tx.Exec("DELETE FROM covers WHERE id IN (SELECT i.id FROM items i WHERE i.lib=? AND i.kind IN ('MusicAlbum','MusicArtist') AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent=i.id))", lib); e != nil {
+		return e
+	}
+	for _, kind := range []string{"Season", "Series", "MusicAlbum", "MusicArtist"} {
 		if _, e = tx.Exec("DELETE FROM items WHERE lib=? AND kind=? AND NOT EXISTS (SELECT 1 FROM items child WHERE child.parent=items.id)", lib, kind); e != nil {
 			return e
 		}
